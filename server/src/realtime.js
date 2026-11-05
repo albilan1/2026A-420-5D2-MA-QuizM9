@@ -29,6 +29,18 @@ import { closeQuestionIfExpired, publicState } from './game.js';
 /** Le serveur Socket.IO ; null tant que attachRealtime n'a pas été appelé. */
 let io = null;
 
+const chats = new Map();
+let nextMessageId = 1;
+
+/** Retourne le chat de cette partie. Le crée, actif et vide, au premier appel. */
+function chatOf(code) {
+  if (!chats.has(code)) {
+    chats.set(code, { enabled: true, messages: [] })
+  }
+
+  return chats.get(code);
+}
+
 /** Greffe Socket.IO au serveur HTTP (celui que retourne app.listen). */
 export function attachRealtime(server) {
   io = new Server(server);
@@ -48,11 +60,53 @@ export function attachRealtime(server) {
           if (room !== socket.id) socket.leave(room);
         }
         socket.join(game.code);
+        socket.data.code = game.code; // 'chat:send' lira ici la partie de CETTE connexion
 
         // Comme GET /api/games/:code : une échéance passée pendant que le
         // serveur était arrêté est constatée ici.
         await closeQuestionIfExpired(game);
-        ack({ game: await publicState(game.code) });
+        ack({ game: await publicState(game.code), chat: chatOf(game.code) });
+      } catch (err) {
+        console.error(err);
+        ack({ error: 'Erreur du serveur.' });
+      }
+    });
+
+    socket.on('chat:send', async (message, ack) => {
+      if (typeof ack !== 'function') return;
+
+      try {
+        const code = socket.data.code;
+        if (!code) return ack({ error: 'Suivez d’abord une partie.' });
+
+        let text = '';
+        if (typeof message?.text === 'string') {
+          text = message.text.trim();
+        }
+        if (!text || text.length > 200) {
+          return ack({ error: 'Message invalide (1 à 200 caractères).' });
+        }
+
+        const game = await repository.findGameByCode(code);
+        if (!game) return ack({ error: 'Partie introuvable.' });
+
+        const player = await repository.findPlayer(game.id, message?.nickname);
+        if (!player) return ack({ error: 'Joueur introuvable.' });
+
+        const chatMessage = {
+          id: nextMessageId++,
+          nickname: message.nickname,
+          text,
+          sentAt: Date.now(),
+        };
+
+        chatOf(code).messages.push(chatMessage);
+
+        // À vous : diffuser chatMessage sous le nom 'chat:message' à toute la salle
+        io.to(code).emit('chat:message', chatMessage);
+
+        ack({});
+
       } catch (err) {
         console.error(err);
         ack({ error: 'Erreur du serveur.' });
